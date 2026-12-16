@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { message } from 'antd';
 import request from '../../api/request';
+import { getToken } from '../../utils/storage';
 import {
   MAX_RECORDING_SECONDS,
   canUseOfficialRecording,
   convertRecordingToWav,
   pickRecorderMimeType
 } from '../../utils/audioEncoding';
+import { splitSpeechSegments } from '../../utils/speechSegments';
 
 const getRecognitionConstructor = () => {
   if (typeof window === 'undefined') return null;
@@ -77,7 +79,9 @@ const useSpeechAssistant = ({ inputValue, setInputValue }) => {
   const baseInputRef = useRef('');
   const speechTaskRef = useRef(0);
   const audioRef = useRef(null);
+  const speechAbortRef = useRef(null);
   const audioUrlRef = useRef(null);
+  const playbackWaitRef = useRef(null);
   const neuralWarningShownRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -122,10 +126,19 @@ const useSpeechAssistant = ({ inputValue, setInputValue }) => {
       window.URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = null;
     }
+    if (playbackWaitRef.current) {
+      const finish = playbackWaitRef.current;
+      playbackWaitRef.current = null;
+      finish();
+    }
   }, []);
 
   const stopSpeaking = useCallback(() => {
     speechTaskRef.current += 1;
+    if (speechAbortRef.current) {
+      speechAbortRef.current.abort();
+      speechAbortRef.current = null;
+    }
     clearAudio();
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       window.speechSynthesis.cancel();
@@ -419,27 +432,193 @@ const useSpeechAssistant = ({ inputValue, setInputValue }) => {
       return;
     }
 
-    try {
+    const fetchSegment = async (segment) => {
       const response = await request.post('/api/speech/synthesize',
-        { text: speechText },
+        { text: segment },
         { responseType: 'blob', timeout: 40000 });
-      if (speechTaskRef.current !== taskId) return;
-
-      const blob = response.data instanceof Blob
+      return response.data instanceof Blob
         ? response.data
         : new Blob([response.data], { type: 'audio/mpeg' });
+    };
+
+    const canStreamPlayback = () => (
+      typeof window.MediaSource === 'function'
+      && window.MediaSource.isTypeSupported('audio/mpeg')
+      && typeof fetch === 'function'
+    );
+
+    const fetchSegmentStream = async (segment) => {
+      const controller = new AbortController();
+      speechAbortRef.current = controller;
+      const token = getToken();
+      const response = await fetch('/api/speech/synthesize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ text: segment, stream: true }),
+        signal: controller.signal
+      });
+      if (!response.ok || !response.body) {
+        throw new Error('stream synthesis failed');
+      }
+      const type = response.headers.get('content-type') || '';
+      if (!type.includes('audio/mpeg')) {
+        throw new Error('stream synthesis returned non-audio');
+      }
+      return response;
+    };
+
+    const playStream = (response) => new Promise((resolve, reject) => {
+      clearAudio();
+      const mediaSource = new window.MediaSource();
+      const audioUrl = window.URL.createObjectURL(mediaSource);
+      audioUrlRef.current = audioUrl;
+      const audio = new window.Audio(audioUrl);
+      audioRef.current = audio;
+      let settled = false;
+      let openTimer = 0;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(openTimer);
+        if (playbackWaitRef.current === finish) playbackWaitRef.current = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      playbackWaitRef.current = () => finish();
+      audio.onended = () => finish();
+      audio.onerror = () => finish(new Error('audio playback failed'));
+
+      // 测试环境里的假 Audio 不会加载媒体，MediaSource 也就不会触发 sourceopen。
+      // 真实浏览器会很快打开；超时后改回整段音频播放，避免一直等不到出声。
+      let sourceOpened = false;
+      openTimer = window.setTimeout(() => {
+        if (!sourceOpened && !settled) finish(new Error('media source did not open'));
+      }, 1200);
+
+      mediaSource.addEventListener('sourceopen', () => {
+        sourceOpened = true;
+        window.clearTimeout(openTimer);
+        let sourceBuffer;
+        try {
+          sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
+        } catch (error) {
+          finish(error);
+          return;
+        }
+        const queue = [];
+        let readingDone = false;
+        let started = false;
+        const pump = () => {
+          if (settled || sourceBuffer.updating || queue.length === 0) {
+            if (!settled && readingDone && !sourceBuffer.updating && queue.length === 0 && mediaSource.readyState === 'open') {
+              try { mediaSource.endOfStream(); } catch (error) { /* 流已结束时忽略 */ }
+            }
+            return;
+          }
+          sourceBuffer.appendBuffer(queue.shift());
+        };
+        sourceBuffer.addEventListener('updateend', () => {
+          if (!started) {
+            started = true;
+            Promise.resolve(audio.play()).catch((error) => finish(error));
+          }
+          pump();
+        });
+        (async () => {
+          const reader = response.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (settled) {
+                await reader.cancel();
+                return;
+              }
+              if (value && value.byteLength) queue.push(value);
+              pump();
+            }
+            readingDone = true;
+            pump();
+          } catch (error) {
+            if (!settled) finish(error);
+          }
+        })();
+      }, { once: true });
+    });
+
+    const playBlob = (blob) => new Promise((resolve, reject) => {
+      clearAudio();
       const audioUrl = window.URL.createObjectURL(blob);
       audioUrlRef.current = audioUrl;
       const audio = new window.Audio(audioUrl);
       audioRef.current = audio;
-      audio.onended = () => {
-        if (speechTaskRef.current !== taskId) return;
-        clearAudio();
-        setSpeakingId(null);
-        setSpeechProvider(null);
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        if (playbackWaitRef.current === finish) playbackWaitRef.current = null;
+        if (error) reject(error);
+        else resolve();
       };
-      audio.onerror = fallbackToSystem;
-      await audio.play();
+      playbackWaitRef.current = () => finish();
+      audio.onended = () => finish();
+      audio.onerror = () => finish(new Error('audio playback failed'));
+      Promise.resolve(audio.play()).catch((error) => finish(error));
+    });
+
+    try {
+      const segments = splitSpeechSegments(speechText);
+      const streamFirst = canStreamPlayback();
+      let pending = streamFirst ? null : fetchSegment(segments[0]);
+      let streamed = null;
+      if (streamFirst) {
+        try {
+          streamed = await fetchSegmentStream(segments[0]);
+        } catch (error) {
+          if (speechTaskRef.current !== taskId) return;
+          streamed = null;
+          pending = fetchSegment(segments[0]);
+        }
+      }
+      for (let index = 0; index < segments.length; index += 1) {
+        if (index === 0 && streamed) {
+          if (segments.length > 1) {
+            pending = fetchSegment(segments[1]);
+            pending.catch(() => {});
+          }
+          try {
+            await playStream(streamed);
+          } catch (error) {
+            if (speechTaskRef.current !== taskId) return;
+            let blob = null;
+            try {
+              // 流已经拿到但浏览器没有接上 MediaSource 时，直接用这份音频播放，避免再请求一次。
+              blob = await streamed.blob();
+            } catch (blobError) {
+              blob = null;
+            }
+            if (!blob || blob.size < 1000) blob = await fetchSegment(segments[0]);
+            if (speechTaskRef.current !== taskId) return;
+            await playBlob(blob);
+          }
+          if (speechTaskRef.current !== taskId) return;
+          continue;
+        }
+        const blob = await pending;
+        if (speechTaskRef.current !== taskId) return;
+        if (index + 1 < segments.length) {
+          pending = fetchSegment(segments[index + 1]);
+          pending.catch(() => {});
+        }
+        await playBlob(blob);
+        if (speechTaskRef.current !== taskId) return;
+      }
+      clearAudio();
+      setSpeakingId(null);
+      setSpeechProvider(null);
     } catch (error) {
       fallbackToSystem();
     }
